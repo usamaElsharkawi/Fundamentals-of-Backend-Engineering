@@ -12,7 +12,7 @@
 > | 2. What is a thread? (lightweight process/LWP, shared memory, own ID, mutex/locking) | ✅ Documented | Unit 2 |
 > | 3. Execution models (single-threaded process, multiple processes, multithreading) | ✅ Documented | Unit 3 |
 > | 4. Process/thread vs CPU competition (I/O bound vs CPU bound, context switching, scheduling, starving) | ✅ Documented | Unit 4 |
-> | 5. How many processes/threads? (rule of thumb: cores = processes/threads) | ⬜ Pending | Unit 5 |
+> | 5. How many processes/threads? (rule of thumb: cores = processes/threads) | ✅ Documented | Unit 5 |
 > | 6. Real-world examples (Redis fork + copy-on-write, SQL Server race condition on clustered leaf page) | ⬜ Pending | Unit 6 |
 >
 > | Unit | Content |
@@ -500,5 +500,100 @@ If hyper-threading is enabled, a core can run 2 hardware threads in parallel. So
 1. **Chunk 1** — CPU is scarce; scheduling deal; preemption on I/O wait; context switch mechanics
 2. **Chunk 2** — I/O bound vs CPU bound: definitions, examples, what your backend actually does
 3. **Chunk 3** — Starving processes; context switch overhead; rule of thumb (cores = count); hyper-threading note
+
+---
+
+## Unit 5 — How Many Processes/Threads? Rule of Thumb
+
+### Direct Answer
+
+The rule of thumb: **number of hardware cores = number of processes/threads**. One core can execute one instruction stream at a time. If you match process/thread count to core count, every core stays busy without wasteful context switching. Spinning up far more processes than cores causes starvation — processes wait in line for CPU time that never comes. Hyper-threading lets a core run two hardware threads, so a 4-core machine with hyper-threading can handle ~8 threads.
+
+---
+
+### Chunk 1 — One core = one instruction stream at a time
+
+**The hardware limit**
+
+A single CPU core can execute only one instruction stream at any instant. It has one Program Counter, one set of registers, one ALU. It cannot truly run two processes simultaneously.
+
+```text
+1 core:
+┌─────────────────────────────────────┐
+│  PC  |  Registers  |  ALU  | Cache  │  ← ONE set
+└─────────────────────────────────────┘
+  Can execute: Process A OR Process B, not both at once
+```
+
+**What this means for process count**
+
+On a 4-core machine:
+- 4 processes = perfect fit (1 per core)
+- 1 process = 3 cores idle (wasted)
+- 100 processes = 96 waiting, constant context switching (thrashing)
+
+The sweet spot is matching count to cores.
+
+---
+
+### Chunk 2 — Starvation when you exceed cores
+
+**What happens with too many processes**
+
+If you spin up 100 processes on 4 cores:
+
+```text
+4 cores:    Core 1 | Core 2 | Core 3 | Core 4
+Executing:  P1     | P2     | P3     | P4
+Waiting:    P5-P100 (96 processes in line)
+```
+
+Each process gets a brief time slice, then gets preempted. With 96 processes waiting, a process might wait a long time before its next turn. They are **starving** — ready to run but starved of CPU time.
+
+**Throughput does not scale linearly**
+
+You might think 100 processes = 25x faster than 4 processes. It's the opposite. More processes = more context switches = more overhead = less useful work per second.
+
+```
+Processes    Throughput (relative)
+1            1x (3 cores idle)
+4            4x (all cores busy, optimal)
+100          <4x (thrashing, context switch overhead dominates)
+```
+
+---
+
+### Chunk 3 — The rule of thumb and hyper-threading
+
+**The rule**
+
+> "Number of cores = number of processes/threads"
+
+If you have a 4-core machine, spin up 4 processes or 4 threads. Each core gets one dedicated instruction stream. No idle cores, no starvation, minimal context switching.
+
+**How engineers apply it**
+
+- 4-core machine → 4 worker processes (Nginx, Postgres)
+- 8-core machine → 8 worker processes
+- 16-core machine → 16 worker processes
+
+**Hyper-threading caveat**
+
+If hyper-threading is enabled, each physical core presents 2 logical threads to the OS. The CPU can interleave two instruction streams on one core (one runs while the other waits for memory).
+
+```
+4 cores + hyper-threading = 8 logical threads
+Rule becomes: 8 threads (or 8 processes) for 4 physical cores
+```
+
+But if hyper-threading is disabled, it's strictly 1:1 — one process per core. The lecturer assumes hyper-threading disabled for the baseline rule: **cores = count**.
+
+---
+
+### Assembly Order — Unit 5
+
+1. **Chunk 1** — One core executes one instruction stream at a time; matching count to cores avoids idle cores and thrashing
+2. **Chunk 2** — Too many processes cause starvation and throughput collapse; context switch overhead dominates
+3. **Chunk 3** — Rule of thumb: hardware cores = processes/threads; hyper-threading doubles logical threads per core
 
 ---
