@@ -13,7 +13,7 @@
 > | 3. Execution models (single-threaded process, multiple processes, multithreading) | ✅ Documented | Unit 3 |
 > | 4. Process/thread vs CPU competition (I/O bound vs CPU bound, context switching, scheduling, starving) | ✅ Documented | Unit 4 |
 > | 5. How many processes/threads? (rule of thumb: cores = processes/threads) | ✅ Documented | Unit 5 |
-> | 6. Real-world examples (Redis fork + copy-on-write, SQL Server race condition on clustered leaf page) | ⬜ Pending | Unit 6 |
+> | 6. Real-world examples (Redis fork + copy-on-write, SQL Server race condition on clustered leaf page) | ✅ Documented | Unit 6 |
 >
 > | Unit | Content |
 > |---|---|
@@ -595,5 +595,147 @@ But if hyper-threading is disabled, it's strictly 1:1 — one process per core. 
 1. **Chunk 1** — One core executes one instruction stream at a time; matching count to cores avoids idle cores and thrashing
 2. **Chunk 2** — Too many processes cause starvation and throughput collapse; context switch overhead dominates
 3. **Chunk 3** — Rule of thumb: hardware cores = processes/threads; hyper-threading doubles logical threads per core
+
+---
+
+## Unit 6 — Real-World Examples
+
+### Direct Answer
+
+Two real-world cases illustrate why process/thread design matters: **Redis** uses `fork()` + copy-on-write (CoW) to take async memory snapshots without blocking the master process, and **SQL Server** suffers mutex contention on clustered index leaf pages when multiple threads insert ordered rows concurrently.
+
+---
+
+### Chunk 1 — Redis: fork + copy-on-write for async snapshots
+
+**The problem**
+
+Redis is an in-memory cache (single process). It can persist data to disk via **asynchronous snapshots** — every few seconds it writes the entire in-memory dataset to disk. But writing 3 GB takes seconds. During that time, if a user changes a key, the snapshot would capture inconsistent data — a key backed up at one value, its related key at another.
+
+```text
+PROBLEM: Snapshot during active writes
+├─ T=0s:   Snapshot starts, copies key1="A", key2="B"
+├─ T=1s:   User changes key1="A" → key1="C"
+├─ T=2s:   Snapshot writes key1="C", key2="B"
+├─ RESULT: Inconsistent — key1 changed mid-snapshot, snapshot is corrupt
+```
+
+**Naive fix that doesn't work: lock memory during snapshot**
+
+Redis could block all writes while snapshotting. But that kills throughput — a `SET` operation takes 3–5 seconds while the 3 GB snapshot writes to disk.
+
+```text
+LOCKED MEMORY APPROACH:
+├─ User sends SET key1=C
+├─ Blocked: "Snapshot in progress, wait 4 seconds"
+├─ Throughput collapses, latency spikes
+```
+
+**Redis solution: fork + copy-on-write**
+
+Redis forks a child process. The child gets a copy of the parent's memory (via CoW) and runs the snapshot on that copy. The master process keeps accepting writes unchanged.
+
+```text
+REDIS SNAPSHOT DESIGN:
+├─ Master process (PID 1000): keeps accepting reads/writes, memory keeps changing
+│
+├─ fork()
+│
+└─ Child process (PID 2000): reads the frozen memory snapshot, writes to disk
+   └─ Writes dump.rdb from copied memory
+```
+
+**Copy-on-write (CoW) — the OS trick**
+
+When fork happens, parent and child initially point to the **same physical memory pages**. The OS marks those pages read-only. As long as both only read, no copying happens. The moment either process writes to a page, that page is copied (before the write) so each has its own version.
+
+```text
+COPY-ON-WRITE MECHANICS:
+├─ T=0: fork() → parent and child share same physical pages (read-only)
+├─ T=1: Master writes to key1 → OS copies that page for master, child keeps original
+├─ T=2: Child reads key1 → sees original value (consistent snapshot)
+├─ T=3: Child writes dump.rdb from its unchanged memory view
+├─ RESULT: Snapshot is consistent; master never blocked
+```
+
+**The catch: memory cost**
+
+If Redis has 10 GB of memory and the master keeps writing during the snapshot, CoW copies every page that gets modified. If 50% of memory changes during the snapshot, you temporarily need 15 GB (10 GB original + 5 GB copied). For large datasets, fork+CoW can be expensive or even OOM.
+
+**Why this matters:** This is a real production trade-off. Redis chooses fork+CoW because it keeps the master available. The alternative (blocking writes) destroys throughput.
+
+---
+
+### Chunk 2 — SQL Server: clustered key mutex contention on leaf page
+
+**The scenario**
+
+SQL Server has a table with a **primary clustered key** (auto-incrementing ID by default). The clustered key determines physical row order — rows must be stored on disk pages in key order. The **leaf page** is the bottom-level B-tree page that actually contains the data rows.
+
+Multiple application threads insert millions of rows concurrently via multiple connections.
+
+**The problem: all threads write to the same leaf page**
+
+Since inserts are ordered by the clustered key (1, 2, 3, 4, 5...), every new row goes to the same "hot" leaf page — the one at the end of the B-tree. All threads compete to write to that one page.
+
+```text
+CLUSTERED KEY INSERT CONTENTION:
+├─ Thread 1: insert row ID=1 → goes to leaf page L
+├─ Thread 2: insert row ID=2 → goes to leaf page L (same page, right after 1)
+├─ Thread 3: insert row ID=3 → goes to leaf page L (same page)
+├─ Thread 4: insert row ID=4 → goes to leaf page L (same page)
+├─ ...
+├─ ALL threads want the same leaf page L at the same time
+```
+
+**The race condition (same as the variable example)**
+
+Each thread must:
+1. Lock the page (mutex/latch)
+2. Read current page state
+3. Insert row
+4. Write page back
+5. Unlock
+
+If two threads interleave without locking, one insert is lost — same `balance = 100; balance = 50` race condition, but at the page level.
+
+**The fix: acquire a mutex (latch) on the page**
+
+SQL Server acquires an exclusive latch on the leaf page. Only one thread writes at a time. Others wait.
+
+```text
+LATCH CONTENTION:
+├─ Thread 1: latch page L → insert ID=1 → unlock
+├─ Thread 2: wait for latch → latch page L → insert ID=2 → unlock
+├─ Thread 3: wait for latch → latch page L → insert ID=3 → unlock
+├─ ...
+├─ All threads serialize on page L
+```
+
+**The cost: throughput collapse**
+
+Latch contention is the database equivalent of mutex contention. Threads spend more time waiting than inserting. Throughput drops dramatically under high concurrent insert load.
+
+**The workaround: single connection for writes**
+
+The lecturer's team discovered: if all inserts come through **one connection** (one session), SQL Server uses a single thread for those inserts. One thread locks the page once, inserts all rows, then unlocks — no contention between threads.
+
+```text
+WORKAROUND: funnel writes through one connection
+├─ 10 connections, 10 threads → 10 threads contend on leaf page → SLOW
+├─ 1 connection, 1 thread → 1 thread inserts all rows sequentially → FAST
+├─ But you can't always control which connection clients use
+```
+
+**SQL Server config: MAXDOP**
+
+You can disable threading at the instance level using `MAXDOP = 1` (max degree of parallelism), forcing single-threaded execution. This eliminates the contention but sacrifices parallelism for other queries.
+
+---
+
+### Assembly Order — Unit 6
+
+1. **Chunk 1** — Redis async snapshot: fork creates child with shared memory via CoW; master keeps accepting writes; child snapshots frozen memory; CoW copies only modified pages; memory cost trade-off
+2. **Chunk 2** — SQL Server clustered key: all ordered inserts target same leaf page; race condition on page writes; exclusive latch serializes threads; throughput collapse; workaround: single connection or MAXDOP=1
 
 ---
