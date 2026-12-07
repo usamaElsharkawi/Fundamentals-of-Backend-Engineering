@@ -10,7 +10,7 @@
 > |---|---|---|
 > | 1. What is a process? (instructions, isolated memory/heap, PID, CPU scheduling, I/O wait preemption) | ✅ Documented | Unit 1 |
 > | 2. What is a thread? (lightweight process/LWP, shared memory, own ID, mutex/locking) | ✅ Documented | Unit 2 |
-> | 3. Execution models (single-threaded process, multiple processes, multithreading) | ⬜ Pending | Unit 3 |
+> | 3. Execution models (single-threaded process, multiple processes, multithreading) | ✅ Documented | Unit 3 |
 > | 4. Process/thread vs CPU competition (I/O bound vs CPU bound, context switching, scheduling, starving) | ⬜ Pending | Unit 4 |
 > | 5. How many processes/threads? (rule of thumb: cores = processes/threads) | ⬜ Pending | Unit 5 |
 > | 6. Real-world examples (Redis fork + copy-on-write, SQL Server race condition on clustered leaf page) | ⬜ Pending | Unit 6 |
@@ -271,5 +271,114 @@ The mutex serializes access to shared memory. Thread A locks, reads, modifies, w
 
 1. **Chunk 1** — Thread = lightweight process/LWP; inherits parent's address space, shares heap/code/data, has own TID and stack, scheduled independently by CPU
 2. **Chunk 2** — Mutex/locking serializes access to shared heap memory to prevent race conditions between threads
+
+---
+
+## Unit 3 — Execution Models
+
+### Direct Answer
+
+There are three ways to structure execution: **single-threaded process** (one process, one thread, simple but one core at a time), **multiple processes** (N isolated processes, each on its own core, high memory overhead), and **multithreading** (one process, N threads sharing memory, lower overhead but mutex required). The choice determines how many CPU cores you can use and how much memory you consume.
+
+---
+
+### Chunk 1 — Three execution models
+
+**Single-threaded process:** One process, one thread. Only one instruction stream executes at a time on one CPU core. No shared memory contention because there's only one thread — no mutex needed. Simple to write, but cannot exploit multiple cores for parallel work.
+
+**Multiple processes:** N processes, each with its own isolated memory space. Each process can be pinned to a different CPU core and execute in parallel. More memory overhead (every process duplicates its address space). Processes can optionally share a separate memory pool, but by default they are isolated.
+
+**Multithreading:** One process, N threads. All threads share the process's heap memory. Threads can be scheduled on different CPU cores and execute concurrently. Less memory overhead than multiple processes (no address space duplication), but threads contend for the same memory — mutexes required.
+
+```text
+SINGLE-THREADED PROCESS        MULTIPLE PROCESSES            MULTITHREADING
+1 process                      N processes                   1 process
+1 thread                       1 thread each                 N threads
+Isolated memory                Isolated memory each          Shared memory (heap)
+No mutex needed                No cross-process mutex        Mutex required
+1 core used at a time          N cores usable (1 per proc)   N cores usable (1 per thread)
+Simple                         Complex (IPC for comms)         Complex (locking)
+Example: Node.js               Example: Nginx                Example: Apache, Envoy, SQL Server
+```
+
+---
+
+### Chunk 2 — Real examples: Node.js, Nginx, Postgres/MySQL
+
+**Node.js — single-threaded process:** Node.js runs one event loop on a single thread. All JavaScript executes on that one thread. It uses a small pool of background threads only for heavy I/O (file system, DNS, crypto), but your application code is single-threaded. No mutex needed for your app code because nothing runs in parallel.
+
+```text
+Node.js app
+├─ 1 process
+├─ 1 thread (event loop)
+└─ Shared nothing — no race conditions in your JS code
+```
+
+**Nginx — multiple processes:** Nginx spins up multiple worker processes (one per CPU core by default). Each worker is an independent process with its own memory. A master process manages them. Workers don't share application memory — they communicate via shared memory zones only for specific things like rate limiting or caching.
+
+```text
+Nginx master (1 process)
+├─ Worker 1 (isolated memory, core 1)
+├─ Worker 2 (isolated memory, core 2)
+├─ Worker 3 (isolated memory, core 3)
+└─ Worker 4 (isolated memory, core 4)
+```
+
+**Postgres / MySQL — multiple processes with shared buffer pool:** Each connection is handled by a separate process (Postgres) or thread (MySQL, depending on config). All processes share a **shared buffer pool** — one blob of memory where disk pages (tables, indexes) are cached. This is shared memory separate from each process's private address space.
+
+```text
+Postgres
+├─ Process A (private memory)
+├─ Process B (private memory)
+├─ Process C (private memory)
+└─ SHARED BUFFER POOL (shared memory blob — table pages, index pages)
+```
+
+**Key difference:** Nginx workers are mostly isolated (private memory). Postgres/MySQL processes share a common buffer pool in addition to their private memory — giving parallelism on multiple cores while sharing cached data.
+
+---
+
+### Chunk 3 — Memory trade-off: multiple processes vs multithreading
+
+**Multiple processes consume more memory:** Each process gets its own isolated address space — its own code, data, heap, and stack pages. If you spin up 100 processes, the OS must maintain 100 separate page tables and 100 private heaps.
+
+**Multithreading consumes less memory:** All threads live inside one process and share one address space. One heap, one code segment, one set of page tables. Threads only need their own small stack. Spawning 100 threads is far cheaper than spawning 100 processes.
+
+```text
+MULTIPLE PROCESSES (e.g., 4 workers)
+├─ Process 1: code + data + heap + stack  ≈ 50 MB
+├─ Process 2: code + data + heap + stack  ≈ 50 MB
+├─ Process 3: code + data + heap + stack  ≈ 50 MB
+└─ Process 4: code + data + heap + stack  ≈ 50 MB
+   Total: ~200 MB + 4 page tables
+
+MULTITHREADING (e.g., 4 threads in 1 process)
+├─ Process 1: code + data + heap          ≈ 50 MB (shared)
+├─ Thread 1 stack                          ≈ 1 MB
+├─ Thread 2 stack                          ≈ 1 MB
+├─ Thread 3 stack                          ≈ 1 MB
+└─ Thread 4 stack                          ≈ 1 MB
+   Total: ~54 MB + 1 page table
+```
+
+**How multiple processes are created — `fork`:** The OS calls `fork()` to duplicate the parent process. The child gets an exact copy of the parent's memory (via copy-on-write optimization, but conceptually a full copy). Each forked process is independent.
+
+**The trade-off:**
+
+| | Multiple processes | Multithreading |
+|---|---|---|
+| Memory | High (each process duplicates address space) | Low (shared heap, separate stacks only) |
+| Isolation | Strong (process A can't crash process B's memory) | Weak (any thread can corrupt shared heap) |
+| Communication | IPC needed (pipes, sockets, shared memory) | Direct (read/write shared variables) |
+| Safety | No cross-process race conditions | Mutex required for shared memory |
+| Core usage | 1 process per core | 1 thread per core |
+
+---
+
+### Assembly Order — Unit 3
+
+1. **Chunk 1** — Three execution models: single-threaded process vs multiple processes vs multithreading
+2. **Chunk 2** — Real examples: Node.js (single-threaded), Nginx (multiple processes), Postgres/MySQL (multiple processes + shared buffer pool)
+3. **Chunk 3** — Memory trade-off: processes consume more (fork, isolated address spaces), threads consume less (shared heap, separate stacks)
 
 ---
