@@ -11,7 +11,7 @@
 > | 1. What is a process? (instructions, isolated memory/heap, PID, CPU scheduling, I/O wait preemption) | ✅ Documented | Unit 1 |
 > | 2. What is a thread? (lightweight process/LWP, shared memory, own ID, mutex/locking) | ✅ Documented | Unit 2 |
 > | 3. Execution models (single-threaded process, multiple processes, multithreading) | ✅ Documented | Unit 3 |
-> | 4. Process/thread vs CPU competition (I/O bound vs CPU bound, context switching, scheduling, starving) | ⬜ Pending | Unit 4 |
+> | 4. Process/thread vs CPU competition (I/O bound vs CPU bound, context switching, scheduling, starving) | ✅ Documented | Unit 4 |
 > | 5. How many processes/threads? (rule of thumb: cores = processes/threads) | ⬜ Pending | Unit 5 |
 > | 6. Real-world examples (Redis fork + copy-on-write, SQL Server race condition on clustered leaf page) | ⬜ Pending | Unit 6 |
 >
@@ -380,5 +380,125 @@ MULTITHREADING (e.g., 4 threads in 1 process)
 1. **Chunk 1** — Three execution models: single-threaded process vs multiple processes vs multithreading
 2. **Chunk 2** — Real examples: Node.js (single-threaded), Nginx (multiple processes), Postgres/MySQL (multiple processes + shared buffer pool)
 3. **Chunk 3** — Memory trade-off: processes consume more (fork, isolated address spaces), threads consume less (shared heap, separate stacks)
+
+---
+
+## Unit 4 — CPU Competition: I/O Bound vs CPU Bound, Context Switching, Starvation
+
+### Direct Answer
+
+CPU time is a scarce resource. Every process and thread competes for it. The OS scheduler decides who gets the core and for how long. A process that keeps the CPU busy with computation is **CPU bound**; a process that spends most of its time waiting for disk, network, or memory is **I/O bound** and gets preempted (kicked off the CPU) so other starving processes can run. Too many processes on too few cores causes constant context switching and starvation, where most processes sit idle waiting for CPU time that never comes.
+
+---
+
+### Chunk 1 — The CPU is scarce: scheduling deal and preemption
+
+**The CPU is a scarce resource**
+
+A CPU core executes one instruction stream at a time. On a 4-core machine, only 4 processes (or threads) can actively execute at any instant. If you have 100 processes, 96 must wait.
+
+**The scheduling deal**
+
+The OS kernel makes a deal with each process:
+
+> "As long as your process has instructions to execute, I'll schedule it on the CPU and give it a slice of CPU time."
+
+But there's a catch:
+
+> "The moment one of your instructions asks for something non-CPU — like reading from disk, waiting for network data, or fetching a large memory block — you get kicked out immediately."
+
+**Why get kicked out?**
+
+CPU cycles are precious. If Process A pauses to wait for disk I/O (which takes milliseconds — an eternity in CPU terms), it would be wasteful to let it hog the core while doing nothing. The kernel preempts Process A and gives the core to Process B, which actually has instructions ready to run.
+
+**Context switching**
+
+When Process A gets kicked out and Process B gets the core, the kernel performs a **context switch**:
+
+1. Save Process A's state (registers, PC, stack pointer, etc.) to its process control block
+2. Load Process B's saved state
+3. Point the CPU at Process B's next instruction
+
+This takes time and is itself overhead — but far less than letting a core sit idle waiting for disk.
+
+**The lecture's key point:** "Getting kicked out of the CPU is something you don't want to happen to your process often. Your backend should stick to the CPU as much as possible."
+
+If your backend is constantly doing I/O (disk, network), it gets context-switched out constantly, wasting cycles on switch overhead instead of useful work.
+
+---
+
+### Chunk 2 — I/O bound vs CPU bound
+
+**CPU bound**
+
+A process is CPU bound when it spends most of its time executing instructions — math, hashing, encryption, compression, graphics algorithms.
+
+```text
+CPU bound work:
+├─ hash write
+├─ addition / multiplication
+├─ crypto operations
+├─ crop-top graphic algorithm
+└─ Any tight loop of pure computation
+```
+
+These processes rarely get preempted because they don't ask for I/O. They hog the CPU until their time slice expires.
+
+**I/O bound**
+
+A process is I/O bound when it spends most of its time waiting for non-CPU resources — disk reads/writes, network requests, database queries.
+
+```text
+I/O bound work:
+├─ read from disk
+├─ write huge blob to disk
+├─ network call (HTTP, RPC, database)
+├─ wait for memory fetch from slow storage
+└─ Any operation that blocks on external latency
+```
+
+These processes get kicked out of the CPU constantly. Each time they issue an I/O request, they're preempted so another process can use the core.
+
+**What your backend actually does matters**
+
+The lecturer's point: "What is your backend actually doing? That's what really matters." A backend doing pure math (CPU bound) behaves very differently from one doing constant database queries (I/O bound) when it comes to scheduling and core utilization.
+
+---
+
+### Chunk 3 — Starving processes, context switch overhead, and the rule of thumb
+
+**Too many processes = starvation**
+
+If you have a 4-core machine and spin up 100 processes:
+
+```text
+4 cores:    Core 1 | Core 2 | Core 3 | Core 4
+Process:    P1     | P2     | P3     | P4     (executing)
+Waiting:    P5-P100 (96 processes waiting in line)
+```
+
+Each process gets scheduled briefly, then context-switched out. Most processes spend more time waiting than executing. They are **starving** — ready to run but never getting enough CPU time to make progress.
+
+**Context switch overhead**
+
+Every preemption forces a context switch: save state, load state, flush caches, reload page tables. If you have 100 processes competing for 4 cores, context switches happen constantly. The CPU spends more time switching than computing.
+
+**The rule of thumb**
+
+> "Number of cores = number of processes/threads"
+
+If you have a 4-core machine, spin up 4 processes (or 4 threads). Each gets a dedicated core. If you spin up 100, you don't get 25x performance — you get thrashing and starvation.
+
+**Hyper-threading note**
+
+If hyper-threading is enabled, a core can run 2 hardware threads in parallel. So a 4-core machine with hyper-threading might handle 8 threads. But without hyper-threading, it's 1:1 — one process per core.
+
+---
+
+### Assembly Order — Unit 4
+
+1. **Chunk 1** — CPU is scarce; scheduling deal; preemption on I/O wait; context switch mechanics
+2. **Chunk 2** — I/O bound vs CPU bound: definitions, examples, what your backend actually does
+3. **Chunk 3** — Starving processes; context switch overhead; rule of thumb (cores = count); hyper-threading note
 
 ---
