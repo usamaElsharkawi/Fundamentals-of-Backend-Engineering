@@ -9,7 +9,7 @@
 > | Question | Status | Covered in |
 > |---|---|---|
 > | 1. TCP three-way handshake (SYN → SYN-ACK → ACK), kernel performs handshake, four-tuple, socket vs connection | ✅ Documented | Unit 1 |
-> | 2. Listening on address + port, network interfaces, 0.0.0.0 vs specific IP, security risk | ⬜ Pending | Unit 2 |
+> | 2. Listening on address + port, network interfaces, 0.0.0.0 vs specific IP, security risk | ✅ Documented | Unit 2 |
 > | 3. Kernel queues: SYN queue, accept queue, backlog, connection lifecycle | ⬜ Pending | Unit 3 |
 > | 4. Socket vs connection, listening socket vs connected socket, file descriptor, 10K connection problem | ✅ Documented | Unit 1 |
 > | 5. Queue full scenarios: SYN flooding, SYN cookies, small backlog, backpressure | ⬜ Pending | Unit 3 |
@@ -164,5 +164,95 @@ LISTENING SOCKET (one per service)
 2. **Chunk 2** — Kernel performs handshake; app calls `connect()`/`listen()`/`accept()`; separation of app vs kernel work
 3. **Chunk 3** — Four-tuple identifies a connection; client ephemeral port assigned by kernel
 4. **Chunk 4** — Socket vs connection; listening socket vs connected socket; one socket → many connections
+
+---
+
+## Unit 2 — Listening on Address + Port, Interfaces, 0.0.0.0 Security
+
+### Direct Answer
+
+You never listen on just a port — you always listen on an **address + port** combination. A server machine has multiple network interfaces (NICs), each with its own IP address (loopback `127.0.0.1`, private LAN `192.168.x.x`, public internet IP). Binding to `0.0.0.0` means listening on **all** interfaces, which exposes your service to the public internet by default. This is how databases like Elasticsearch and MongoDB get leaked. Admin/internal APIs should bind only to `127.0.0.1` or the private NIC IP.
+
+---
+
+### Chunk 1 — Multiple NICs, Multiple IP Addresses
+
+**What a server machine looks like:**
+
+Each network interface card (NIC) gets its own IP address:
+
+```text
+SERVER MACHINE
+├─ NIC 1: Loopback        → 127.0.0.1 / ::1           (only this machine)
+├─ NIC 2: Private LAN     → 192.168.1.3               (your local network)
+├─ NIC 3: Public internet → 74.0.9.3.128              (the whole internet)
+└─ NIC 4: VPN / cloud     → 10.0.0.5                  (virtual private cloud)
+```
+
+**Why this matters:** When your app calls `listen()`, it must choose which NIC(s) to accept connections on. Listening on all NICs means anyone who can reach any of those IPs can try to connect.
+
+---
+
+### Chunk 2 — 0.0.0.0 Means "All Interfaces"
+
+**What happens when you don't specify an IP:**
+
+```javascript
+// Node.js example - BAD PRACTICE
+server.listen(8080);  // binds to 0.0.0.0:8080 by default
+```
+
+`0.0.0.0` is a wildcard that means "every local IP address on this machine." Your process becomes reachable on:
+
+| Interface | IP | Reachable from |
+|---|---|---|
+| Loopback | 127.0.0.1 | Only this machine |
+| Private LAN | 192.168.1.3 | Your local network |
+| Public internet | 74.0.9.3.128 | Anyone on the internet |
+
+**Why this is bad practice:** You might intend an admin API to be used only from this machine (via `127.0.0.1`). But if you bind to `0.0.0.0:8080`, that admin API is reachable from the public internet too.
+
+```text
+GOOD:  listen("127.0.0.1", 8080)   → only localhost
+GOOD:  listen("192.168.1.3", 8080) → only LAN
+BAD:   listen("0.0.0.0", 8080)    → EVERYTHING, including public internet
+BAD:   listen(8080)               → usually defaults to 0.0.0.0 (Node.js, etc.)
+```
+
+---
+
+### Chunk 3 — Real-World Consequence: Publicly Leaked Databases
+
+**The Elasticsearch / MongoDB pattern in the news:**
+
+```text
+WHAT HAPPENS:
+├─ Engineer spins up Elasticsearch or MongoDB on a cloud VM
+├─ Default config listens on 0.0.0.0:9200 (or 27017)
+├─ No authentication enabled by default
+├─ Service is now reachable at <public-ip>:9200 from anywhere
+├─ Attackers scan the internet, find open ports, read/modify/delete data
+├─ Headline: "Elasticsearch database leaked, millions of records exposed"
+```
+
+**This is DB 101:** A database has no business being exposed to the public internet. It should live in a private network, accessed only through a reverse proxy or bastion host, with authentication and network-level firewalling.
+
+**What you should do instead:**
+
+```text
+IDEAL ARCHITECTURE:
+├─ Public internet → Reverse Proxy (Nginx/Envoy) on public NIC
+├─ Reverse Proxy → Backend App on private NIC (192.168.x.x)
+├─ Backend App → Database on private NIC (192.168.x.y)
+├─ Database listens only on 127.0.0.1 or private IP, never 0.0.0.0
+```
+
+---
+
+### Assembly Order — Unit 2
+
+1. **Chunk 1** — Multiple NICs, each with its own IP (loopback, private LAN, public)
+2. **Chunk 2** — 0.0.0.0 = all interfaces; default `listen(port)` often binds to 0.0.0.0
+3. **Chunk 3** — Security risk: publicly leaked databases; bind admin APIs to 127.0.0.1 or private IP only
 
 ---
