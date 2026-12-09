@@ -10,9 +10,9 @@
 > |---|---|---|
 > | 1. TCP three-way handshake (SYN → SYN-ACK → ACK), kernel performs handshake, four-tuple, socket vs connection | ✅ Documented | Unit 1 |
 > | 2. Listening on address + port, network interfaces, 0.0.0.0 vs specific IP, security risk | ✅ Documented | Unit 2 |
-> | 3. Kernel queues: SYN queue, accept queue, backlog, connection lifecycle | ⬜ Pending | Unit 3 |
+> | 3. Kernel queues: SYN queue, accept queue, backlog, connection lifecycle | ✅ Documented | Unit 3 |
 > | 4. Socket vs connection, listening socket vs connected socket, file descriptor, 10K connection problem | ✅ Documented | Unit 1 |
-> | 5. Queue full scenarios: SYN flooding, SYN cookies, small backlog, backpressure | ⬜ Pending | Unit 3 |
+> | 5. Queue full scenarios: SYN flooding, SYN cookies, small backlog, backpressure | ✅ Documented | Unit 3 |
 >
 > | Unit | Content |
 > |---|---|
@@ -254,5 +254,187 @@ IDEAL ARCHITECTURE:
 1. **Chunk 1** — Multiple NICs, each with its own IP (loopback, private LAN, public)
 2. **Chunk 2** — 0.0.0.0 = all interfaces; default `listen(port)` often binds to 0.0.0.0
 3. **Chunk 3** — Security risk: publicly leaked databases; bind admin APIs to 127.0.0.1 or private IP only
+
+---
+
+## Unit 3 — Kernel Queues: SYN Queue, Accept Queue, Backlog, Connection Lifecycle
+
+### Direct Answer
+
+The kernel maintains two queues for incoming connections: the **SYN queue** (half-open connections waiting for the client's ACK) and the **accept queue** (fully established connections waiting for the app to call `accept()`). The `backlog` parameter limits how many completed connections can wait. If the accept queue fills, new connections are dropped or not acknowledged. If the SYN queue fills (SYN flood), legitimate clients are blocked. `accept()` removes a completed connection from the accept queue and returns a connected socket (file descriptor) to the process — the kernel still owns the TCP state.
+
+---
+
+### Chunk 1 — SYN Queue: Half-Open Connections
+
+**What the SYN queue holds:**
+
+The SYN queue (incomplete connection queue) holds **half-open connections** — connections where the server received the client's SYN, sent SYN-ACK, and is waiting for the client's ACK.
+
+```text
+CLIENT                                                  SERVER KERNEL
+  |                                                         |
+  |--- SYN (seq=x) ---------------------------------------> |  [SYN QUEUE] Entry created:
+  |                                                         |  src IP:port, dst IP:port, seq=x
+  |                                                         |  State: SYN-RECEIVED
+  |                                                         |  Reply: SYN-ACK (seq=y, ack=x+1)
+  |<--- SYN-ACK (seq=y, ack=x+1) -------------------------- |
+  |                                                         |  Entry stays in SYN QUEUE
+  |                                                         |  waiting for ACK...
+  |--- ACK (ack=y+1) -------------------------------------> |  [ACCEPT QUEUE] Handshake complete,
+  |                                                         |  entry moved here. State: ESTABLISHED
+```
+
+**Key corrections from your understanding:**
+
+- The SYN queue entry is created **after** the kernel sends SYN-ACK, not before.
+- It sits in the SYN queue **only until the ACK arrives**. Once ACK arrives, the handshake is done.
+- The SYN queue has a finite size. If it fills up (SYN flood), the kernel drops new SYNs or uses SYN cookies.
+- **Both queues live in kernel space**, not in your process's memory.
+
+---
+
+### Chunk 2 — Accept Queue: Completed Connections Waiting for the App
+
+**What the accept queue holds:**
+
+The accept queue holds **fully established (completed) connections** — handshake done, waiting for your application to call `accept()`.
+
+```text
+SERVER KERNEL                                         BACKEND PROCESS
+  |                                                         |
+  |--- [SYN QUEUE] Half-open: waiting for ACK -------------- |
+  |                                                         |
+  |--- [ACCEPT QUEUE] Fully established: waiting for accept()|
+  |   Conn 1: (10.0.0.5:54321 → 192.168.1.3:80) ESTABLISHED |
+  |   Conn 2: (10.0.0.6:54322 → 192.168.1.3:80) ESTABLISHED |
+  |   Conn 3: (10.0.0.7:54323 → 192.168.1.3:80) ESTABLISHED |
+  |                                                         |
+  |<--- accept() ------------------------------------------ |  App calls accept()
+  |                                                         |
+  |   Removes Conn 1 from accept queue, returns             |
+  |   connected socket (fd=4) to process                    |
+  |                                                         |
+  |--- [ACCEPT QUEUE] Conn 2, Conn 3 remaining ------------- |
+```
+
+**Step by step:**
+
+1. Client sends SYN → kernel creates entry in **SYN queue**, sends SYN-ACK
+2. Client sends ACK → kernel completes handshake, moves entry from **SYN queue → accept queue**
+3. Connection now sits in **accept queue** (fully established, but app hasn't touched it yet)
+4. App calls `accept()` → kernel removes one entry from accept queue, returns a **connected socket** (file descriptor)
+5. App reads/writes using that file descriptor
+
+**Key corrections:**
+
+| Your understanding | Correction |
+|---|---|
+| Connection moves to accept queue after ACK | ✅ Correct |
+| `accept()` removes it from the queue | ✅ Correct (from accept queue specifically) |
+| Process "owns" the connection | ❌ Kernel owns TCP state; process gets a file descriptor handle |
+| Removed from SYN queue by accept() | ❌ Already left SYN queue when handshake completed |
+
+**What happens if the app doesn't call `accept()` fast enough:**
+
+The accept queue has a finite size (set by `backlog` in `listen()`). If it fills up:
+- New completed connections have nowhere to go
+- The kernel may not send the final ACK to the client
+- The client's `connect()` hangs or times out
+- This is backpressure: the backend isn't accepting connections fast enough
+
+---
+
+### Chunk 3 — Backlog, Queue Full, SYN Flooding, SYN Cookies
+
+**Backlog:**
+
+The `backlog` parameter in `listen(ip, port, backlog)` sets the maximum length of the **accept queue** (and often the SYN queue too, implementation-dependent). It's the number of completed connections the kernel will hold waiting for your app to call `accept()`.
+
+---
+
+**Scenario A: Accept Queue Full (Backend Too Slow)**
+
+```text
+SERVER KERNEL                                         BACKEND PROCESS
+  |                                                         |
+  |--- [ACCEPT QUEUE] FULL (backlog=10) ------------------- |
+  |   Conn 1..10: all ESTABLISHED, waiting for accept()     |
+  |                                                         |
+  |--- Client 11 completes handshake ---------------------> |
+  |   No room in accept queue                               |
+  |   Kernel does NOT send final ACK (or drops it)          |
+  |   Client 11's connect() hangs / times out               |
+  |                                                         |
+  |--- Browser: "Loading..." forever ---------------------> |
+```
+
+**Result:** New clients cannot establish connections at all. From the user's perspective: "Chrome is just waiting."
+
+**Lecture's point:** This is the #1 problem reverse proxies (Nginx, Envoy) solve. They accept connections as fast as possible at the edge, then forward to backend — shielding the backend from connection-establishment pressure.
+
+---
+
+**Scenario B: SYN Queue Full (SYN Flooding)**
+
+Shady clients send SYN but never send the ACK:
+
+```text
+SHADY CLIENT A                                      SERVER KERNEL
+  |--- SYN -------------------------------------------> |  [SYN QUEUE] Entry 1 (waiting for ACK)
+  |--- [never sends ACK]                              |  [SYN QUEUE] Entry 2 (waiting for ACK)
+SHADY CLIENT B                                      |  [SYN QUEUE] Entry 3 (waiting for ACK)
+  |--- SYN -------------------------------------------> |  ...
+  |--- [never sends ACK]                              |  [SYN QUEUE] FULL (backlog=10)
+SHADY CLIENT C                                      |
+  |--- SYN -------------------------------------------> |  SYN QUEUE FULL
+  |   (legitimate client!)                            |  Legitimate SYN dropped
+  |   [never gets SYN-ACK]                            |  Client hangs
+```
+
+**SYN Flooding attack:** Fill the SYN queue with half-open connections so legitimate clients can't connect.
+
+**SYN Cookies (the fix):** Instead of storing state in the SYN queue, the kernel encodes the connection state into a cryptographic cookie in the SYN-ACK's sequence number. When the client returns the ACK, the kernel validates the cookie and reconstructs the state — no SYN queue entry needed. Makes the handshake effectively stateless.
+
+```text
+WITHOUT SYN COOKIES:                          WITH SYN COOKIES:
+├─ Store state in SYN queue                   ├─ Encode state in SYN-ACK sequence number
+├─ Queue fills up under attack                ├─ No queue entry needed
+├─ Legitimate clients dropped                 ├─ Legitimate clients served
+├─ Vulnerable to SYN flood                    ├─ Resistant to SYN flood
+```
+
+---
+
+**Scenario C: Small Backlog**
+
+If `backlog` is too small (e.g., 5 or 6):
+
+```text
+backlog=5:  Accept queue holds 5 connections
+            6th completed connection → dropped / not ACKed
+            Burst of 10 simultaneous clients → 5 served, 5 fail
+```
+
+**Default:** Linux often defaults to ~128 or higher (some say 1000+). But increasing backlog costs memory (each queue entry is a kernel data structure). Trade-off: more backlog = more memory, more connections queued, but longer wait times for clients sitting in queue.
+
+---
+
+**Diagnosis Symptoms:**
+
+| Symptom | Likely Cause |
+|---|---|
+| Browser "Loading..." forever, TCP dump shows no ACK from server | Accept queue full or SYN queue full |
+| Connection established but request never gets processed | Backend CPU saturated, not accepting/reading fast enough |
+| Connection refused immediately | No listener on that address:port |
+| Connection times out | SYN queue full, firewall dropping packets |
+
+---
+
+### Assembly Order — Unit 3
+
+1. **Chunk 1** — SYN queue: half-open connections waiting for client ACK
+2. **Chunk 2** — Accept queue: completed connections waiting for `accept()`; process gets file descriptor, kernel owns TCP state
+3. **Chunk 3** — Backlog limit; accept queue full → backpressure; SYN queue full → SYN flood; SYN cookies fix; small backlog trade-off
 
 ---
