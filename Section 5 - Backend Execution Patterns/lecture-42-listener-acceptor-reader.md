@@ -67,12 +67,12 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Roles
-        L[Listener: socket() bind() listen() waits]
-        A[Acceptor: accept(fd=3)]
-        R[Reader/Writer: read(fd=4) write(fd=4)]
+        L["Listener: socket() bind() listen() waits"]
+        A["Acceptor: accept(fd=3)"]
+        R["Reader/Writer: read(fd=4) write(fd=4)"]
     end
-    L -.->|never calls| A
-    A -.->|hands off fd=4| R
+    L -->|never calls| A
+    A -->|hands off fd=4| R
     style L fill:#e1f5e1
     style A fill:#fff4e1
     style R fill:#e1e1f5
@@ -94,7 +94,7 @@ The listener:
 
 ```mermaid
 flowchart LR
-    subgraph "Listening Socket (fd=3, bound to 192.168.1.3:8080)"
+    subgraph LS["Listening Socket (fd=3, bound to 192.168.1.3:8080)"]
         L[fd=3<br/>Listening Socket]
     end
     C1[Client A<br/>10.0.0.1:50001]
@@ -462,11 +462,11 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    subgraph "One Process / One Thread"
-        L[Listener: socket+bind+listen fd=3]
-        A[Acceptor: accept(fd=3) -> fd=4]
-        R[Reader/Writer: read/write fd=4]
-        C[close(fd=4)]
+    subgraph P1["One Process / One Thread"]
+        L["Listener: socket+bind+listen fd=3"]
+        A["Acceptor: accept(fd=3) -> fd=4"]
+        R["Reader/Writer: read/write fd=4"]
+        C["close(fd=4)"]
     end
     L --> A --> R --> C
 ```
@@ -475,12 +475,12 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    subgraph "One Process / Multiple Threads"
-        L[Thread 1: Listener fd=3]
-        A[Thread 2: Acceptor accept(fd=3)]
-        R1[Thread 3: Reader read(fd=4)]
-        R2[Thread 4: Reader read(fd=5)]
-        R3[Thread 5: Reader read(fd=6)]
+    subgraph P2["One Process / Multiple Threads"]
+        L["Thread 1: Listener fd=3"]
+        A["Thread 2: Acceptor accept(fd=3)"]
+        R1["Thread 3: Reader read(fd=4)"]
+        R2["Thread 4: Reader read(fd=5)"]
+        R3["Thread 5: Reader read(fd=6)"]
     end
     L --> A
     A --> R1
@@ -492,14 +492,14 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    subgraph "One Process / Many Threads"
-        L[Thread 1: Listener fd=3]
-        A1[Thread 2: Acceptor A1]
-        A2[Thread 3: Acceptor A2]
-        R1[Thread 4: Reader R1]
-        R2[Thread 5: Reader R2]
-        R3[Thread 6: Reader R3]
-        R4[Thread 7: Reader R4]
+    subgraph P3["One Process / Many Threads"]
+        L["Thread 1: Listener fd=3"]
+        A1["Thread 2: Acceptor A1"]
+        A2["Thread 3: Acceptor A2"]
+        R1["Thread 4: Reader R1"]
+        R2["Thread 5: Reader R2"]
+        R3["Thread 6: Reader R3"]
+        R4["Thread 7: Reader R4"]
     end
     L --> A1
     L --> A2
