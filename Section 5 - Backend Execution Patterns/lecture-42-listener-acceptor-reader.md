@@ -9,7 +9,7 @@
 > | Question | Status | Covered in |
 > |---|---|---|
 > | 1. What is a listener? (calls socket(), bind(), listen(); passively waits; does nothing else) | ✅ Documented | Unit 1 |
-> | 2. What is an acceptor? (has access to socket ID, calls accept() to get connection file descriptors) | ⬜ Pending | Unit 2 |
+> | 2. What is an acceptor? (has access to socket ID, calls accept() to get connection file descriptors) | ✅ Documented | Unit 2 |
 > | 3. What is a reader/writer? (reads/writes data on the connection; can be same or different from acceptor) | ⬜ Pending | Unit 3 |
 > | 4. Can these roles be separated? (1 listener + N acceptors + M readers; enabled by threads/processes) | ⬜ Pending | Unit 4 |
 >
@@ -109,5 +109,94 @@ The listener socket (fd=3) represents the **service** (port 8080). Each accepted
 1. **Chunk 1** — Listener calls `socket()`, `bind(address, port)`, `listen()`; gets back a listening socket ID
 2. **Chunk 2** — Listener does not `accept()`, `read()`, or `write()`; it only passively waits
 3. **Chunk 3** — One listening socket serves many clients; each accepted connection gets its own new socket
+
+---
+
+## Unit 2 — What is an Acceptor?
+
+### Direct Answer
+
+An acceptor is the thread or process that calls `accept()` on the **listening socket's file descriptor**. The kernel removes one completed connection from the accept queue and returns a **new connected socket file descriptor** (a different fd from the listening socket) to the acceptor. The acceptor does not read or write data — its only job is to take completed connections from the kernel queue and hand off the connected socket.
+
+---
+
+### Chunk 1 — Acceptor calls accept() on the listening socket fd
+
+**What the acceptor does:**
+
+```text
+LISTENING SOCKET (fd=3)                    ACCEPTOR (thread/process)          KERNEL
+  |                                               |                                         |
+  |                                               |--- accept(fd=3) ----------------------> |
+  |                                               |                                         |  accept queue:
+  |                                               |                                         |  [Conn A][Conn B][Conn C]
+  |                                               |                                         |
+  |                                               |<--- connected socket (fd=4) ----------- |
+  |                                               |   (NEW fd, different from fd=3)        |
+  |                                               |                                         |
+  |                                               |   [accept queue now has Conn B, Conn C] |
+```
+
+**Key points:**
+
+- The acceptor calls `accept()` on the **listening socket's fd** (fd=3), not on a new socket.
+- `accept()` returns a **brand-new file descriptor** (e.g., fd=4) that represents the connected socket for one specific client.
+- The listening socket (fd=3) stays open and unchanged; it can accept more connections.
+- Each call to `accept()` removes one completed connection from the accept queue.
+
+---
+
+### Chunk 2 — The acceptor does not read or write
+
+**What the acceptor does NOT do:**
+
+```text
+ACCEPTOR                    READER/WRITER
+  |                           |
+  |--- accept(fd=3) --------> |                           |
+  |<--- connected socket      |--- read(fd=4) ----------> |
+  |   (fd=4)                  |--- write(fd=4) ---------> |
+```
+
+The acceptor:
+- ❌ Does **not** call `read()` on the connected socket
+- ❌ Does **not** call `write()` on the connected socket
+- ❌ Does **not** handle any client data
+- ✅ Only calls `accept()` and passes the connected socket fd to a reader (or keeps it for itself if it's also the reader)
+
+**Why separate acceptor from reader?** Accepting is about taking connections from the queue; reading is about processing actual data payloads. These can be done by different threads or processes — the acceptor hands off the connected socket fd to a reader thread/process.
+
+---
+
+### Chunk 3 — Blocking behavior and queue interaction
+
+**What happens when the accept queue is empty:**
+
+```text
+ACCEPTOR                                      KERNEL
+  |                                             |
+  |--- accept(fd=3) --------------------------> |
+  |                                             |  accept queue empty?
+  |   [BLOCKED - waiting]                       |  YES
+  |   [cannot do anything else]                 |  remove acceptor from CPU
+  |                                             |  wait for completed connection...
+  |                                             |
+  |   [handshake completes for a client]        |  connection moves to accept queue
+  |                                             |  wake up acceptor
+  |<--- accept() returns fd=4 ----------------- |  give connected socket to acceptor
+```
+
+**Key points:**
+- If the accept queue is empty, `accept()` **blocks** — the OS removes the acceptor process from the CPU until a connection arrives.
+- This is why high-performance backends use multiple acceptor threads or non-blocking/async `accept()`.
+- Once `accept()` returns, the acceptor holds a connected socket fd (e.g., fd=4) and can pass it to a reader or read from it directly.
+
+---
+
+### Assembly Order — Unit 2
+
+1. **Chunk 1** — Acceptor calls `accept()` on the listening socket fd; kernel returns a new connected socket fd
+2. **Chunk 2** — Acceptor does not `read()` or `write()`; only takes connections from the queue
+3. **Chunk 3** — `accept()` blocks when accept queue is empty; each call returns one connected socket fd
 
 ---
