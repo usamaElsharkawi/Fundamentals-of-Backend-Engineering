@@ -11,7 +11,7 @@
 > | 1. What is a listener? (calls socket(), bind(), listen(); passively waits; does nothing else) | ✅ Documented | Unit 1 |
 > | 2. What is an acceptor? (has access to socket ID, calls accept() to get connection file descriptors) | ✅ Documented | Unit 2 |
 > | 3. What is a reader/writer? (reads/writes data on the connection; can be same or different from acceptor) | ✅ Documented | Unit 3 |
-> | 4. Can these roles be separated? (1 listener + N acceptors + M readers; enabled by threads/processes) | ⬜ Pending | Unit 4 |
+> | 4. Can these roles be separated? (1 listener + N acceptors + M readers; enabled by threads/processes) | ✅ Documented | Unit 4 |
 >
 > | Unit | Content |
 > |---|---|
@@ -34,19 +34,18 @@ A listener is the thread or process that creates a socket via `socket()`, binds 
 
 **What the listener does step by step:**
 
-```text
-PROCESS (the listener thread)                    KERNEL
-  |                                               |
-  |--- socket() --------------------------------> |  creates socket data structure
-  |                                               |
-  |--- bind("192.168.1.3", 8080) --------------> |  binds socket to address+port
-  |                                               |
-  |--- listen() --------------------------------> |  marks socket as passive listener
-  |                                               |
-  |<--- listening socket ID (fd=3) ------------- |  fd refers to kernel socket
-  |                                               |
-  |   [JUST WAITS]                               |  kernel queues incoming SYNs
-  |   (no accept, no read)                       |  in SYN queue / accept queue
+```mermaid
+sequenceDiagram
+    participant Proc as Listener Process/Thread
+    participant K as Kernel
+
+    Proc->>K: socket()
+    K-->>Proc: socket fd
+    Proc->>K: bind(address, port)
+    K-->>Proc: bound
+    Proc->>K: listen()
+    K-->>Proc: fd=3 (listening socket)
+    Note over Proc,K: Listener now holds fd=3<br/>and passively waits
 ```
 
 **Three system calls:**
@@ -65,16 +64,18 @@ PROCESS (the listener thread)                    KERNEL
 
 **What the listener does NOT do:**
 
-```text
-LISTENER                    ACCEPTOR                    READER/WRITER
-  |                           |                           |
-  |--- socket()               |                           |
-  |--- bind()                 |                           |
-  |--- listen()               |                           |
-  |   [waits]                 |--- accept(fd=3) --------> |                           |
-  |                           |<--- connected socket    |                           |
-  |                           |   (fd=4, fd=5, ...)     |--- read(fd=4) ----------> |
-  |                           |                           |--- write(fd=4) -------> |
+```mermaid
+flowchart LR
+    subgraph Roles
+        L[Listener<br>socket()<br>bind()<br>listen()<br>waits]
+        A[Acceptor<br>accept(fd=3)]
+        R[Reader/Writer<br>read(fd=4)<br>write(fd=4)]
+    end
+    L -.->|never calls| A
+    A -.->|hands off fd=4| R
+    style L fill:#e1f5e1
+    style A fill:#fff4e1
+    style R fill:#e1e1f5
 ```
 
 The listener:
@@ -91,13 +92,24 @@ The listener:
 
 **The listening socket stays the same while many clients connect:**
 
-```text
-LISTENING SOCKET (fd=3, bound to 192.168.1.3:8080)
-    │
-    ├─ Client A connects (10.0.0.1:50001) ──→ acceptor accepts ──→ connected socket fd=4
-    ├─ Client B connects (10.0.0.2:50002) ──→ acceptor accepts ──→ connected socket fd=5
-    ├─ Client C connects (10.0.0.3:50003) ──→ acceptor accepts ──→ connected socket fd=6
-    └─ ...still listening on fd=3, never changes
+```mermaid
+flowchart LR
+    subgraph "Listening Socket (fd=3, bound to 192.168.1.3:8080)"
+        L[fd=3<br/>Listening Socket]
+    end
+    C1[Client A<br/>10.0.0.1:50001]
+    C2[Client B<br/>10.0.0.2:50002]
+    C3[Client C<br/>10.0.0.3:50003]
+    S4[Connected Socket<br/>fd=4]
+    S5[Connected Socket<br/>fd=5]
+    S6[Connected Socket<br/>fd=6]
+
+    C1 -->|acceptor accepts| S4
+    C2 -->|acceptor accepts| S5
+    C3 -->|acceptor accepts| S6
+    L -.->|still listening,<br/>never changes| S4
+    L -.->|still listening,<br/>never changes| S5
+    L -.->|still listening,<br/>never changes| S6
 ```
 
 The listener socket (fd=3) represents the **service** (port 8080). Each accepted connection gets its own new socket (fd=4, 5, 6...) representing an individual client. The listener never changes and never handles individual client data.
@@ -376,5 +388,142 @@ CLIENT                                                  LISTENER              AC
 6. Writer calls `write(fd=4)` to send response bytes
 7. Reader/Writer calls `close(fd=4)`
 8. Listener continues on fd=3 for the next client
+
+---
+
+## Unit 4 — Can These Roles Be Separated?
+
+### Direct Answer
+
+Yes — the listener, acceptor, and reader/writer roles can be handled by different threads or processes. Because all threads in a process share the same memory space, passing a connected socket file descriptor (fd) between threads is trivial (just pass the integer). Between processes, fd passing requires IPC (Unix domain sockets with `SCM_RIGHTS`). You can run 1 listener, N acceptors, and M readers to match the workload: accepting is cheap, reading/writing is expensive.
+
+---
+
+### Chunk 1 — Same process, different threads (fd sharing is trivial)
+
+**Threads share memory, so the connected socket fd is just an integer that can be passed directly:**
+
+```mermaid
+sequenceDiagram
+    participant L as Thread 1: Listener
+    participant A as Thread 2: Acceptor
+    participant R as Thread 3: Reader
+    participant K as Kernel
+
+    L->>K: socket(), bind(), listen()
+    K-->>L: fd=3 (listening)
+    L->>A: share fd=3 (same memory)
+    A->>K: accept(fd=3)
+    K-->>A: fd=4 (connected)
+    A->>R: pass fd=4 (shared memory)
+    R->>K: read(fd=4)
+    K-->>R: request bytes
+    R->>K: write(fd=4, response)
+    R->>K: close(fd=4)
+```
+
+**Key points:**
+- All threads share the same file descriptor table — fd=3 and fd=4 are visible to all threads.
+- The acceptor passes fd=4 to the reader by simply passing the integer.
+- No IPC needed — zero overhead for fd handoff.
+
+---
+
+### Chunk 2 — Different processes (fd passing requires IPC)
+
+**Processes do NOT share memory, so fd passing requires Unix domain sockets with `SCM_RIGHTS`:**
+
+```mermaid
+sequenceDiagram
+    participant P1 as Process 1: Acceptor
+    participant P2 as Process 2: Reader
+    participant UDS as Unix Domain Socket
+    participant K as Kernel
+
+    P1->>K: accept(fd=3)
+    K-->>P1: fd=4 (connected)
+    P1->>UDS: sendmsg(fd=4, SCM_RIGHTS)
+    UDS->>P2: recvmsg() receives fd=4
+    P2->>K: read(fd=4)
+    K-->>P2: request bytes
+```
+
+**Key points:**
+- Processes have separate file descriptor tables — fd=4 in Process 1 is not the same as fd=4 in Process 2.
+- `SCM_RIGHTS` ancillary message on a Unix domain socket transfers the actual open file description to the receiving process.
+- The kernel creates a new fd number in the receiving process that refers to the same underlying connection.
+- More overhead than thread-based fd sharing, but provides stronger isolation.
+
+---
+
+### Chunk 3 — Architecture patterns
+
+**Pattern 1: Single process (all roles in one thread)**
+
+```mermaid
+flowchart LR
+    subgraph "One Process / One Thread"
+        L[Listener: socket+bind+listen<br>fd=3]
+        A[Acceptor: accept(fd=3)<br>→ fd=4]
+        R[Reader/Writer: read/write<br>fd=4]
+        C[close(fd=4)]
+    end
+    L --> A --> R --> C
+```
+
+**Pattern 2: Split acceptor/reader (multiple threads)**
+
+```mermaid
+flowchart LR
+    subgraph "One Process / Multiple Threads"
+        L[Thread 1: Listener<br>fd=3]
+        A[Thread 2: Acceptor<br>accept(fd=3)]
+        R1[Thread 3: Reader<br>read(fd=4)]
+        R2[Thread 4: Reader<br>read(fd=5)]
+        R3[Thread 5: Reader<br>read(fd=6)]
+    end
+    L --> A
+    A --> R1
+    A --> R2
+    A --> R3
+```
+
+**Pattern 3: 1 listener + N acceptors + M readers (maximum throughput)**
+
+```mermaid
+flowchart LR
+    subgraph "One Process / Many Threads"
+        L[Thread 1: Listener<br>fd=3]
+        A1[Thread 2: Acceptor A1]
+        A2[Thread 3: Acceptor A2]
+        R1[Thread 4: Reader R1]
+        R2[Thread 5: Reader R2]
+        R3[Thread 6: Reader R3]
+        R4[Thread 7: Reader R4]
+    end
+    L --> A1
+    L --> A2
+    A1 --> R1
+    A1 --> R2
+    A2 --> R3
+    A2 --> R4
+```
+
+**Trade-off matrix:**
+
+| Architecture | Threads/Processes | FD Passing | Complexity | Best for |
+|---|---|---|---|---|
+| Single process, single thread | 1 thread | N/A | Simple | Low traffic, simple logic |
+| Split acceptor/reader | 2+ threads | Shared memory (trivial) | Low | Moderate traffic, CPU-heavy parsing |
+| 1 listener + N acceptors + M readers | N+M+1 threads | Shared memory (trivial) | Medium | High connection rate, heavy processing |
+| 1 listener + N acceptors + M readers (processes) | N+M+1 processes | SCM_RIGHTS via Unix socket | High | Need process isolation/crash safety |
+
+---
+
+### Assembly Order — Unit 4
+
+1. **Chunk 1** — Same process threads share fd table; pass fd integer directly
+2. **Chunk 2** — Different processes need `SCM_RIGHTS` via Unix domain socket to pass fd
+3. **Chunk 3** — Architecture patterns: single thread, split acceptor/reader, 1+N+M; trade-off matrix
 
 ---
