@@ -67,9 +67,9 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph Roles
-        L[Listener<br>socket()<br>bind()<br>listen()<br>waits]
-        A[Acceptor<br>accept(fd=3)]
-        R[Reader/Writer<br>read(fd=4)<br>write(fd=4)]
+        L[Listener: socket() bind() listen() waits]
+        A[Acceptor: accept(fd=3)]
+        R[Reader/Writer: read(fd=4) write(fd=4)]
     end
     L -.->|never calls| A
     A -.->|hands off fd=4| R
@@ -463,9 +463,9 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph "One Process / One Thread"
-        L[Listener: socket+bind+listen<br>fd=3]
-        A[Acceptor: accept(fd=3)<br>→ fd=4]
-        R[Reader/Writer: read/write<br>fd=4]
+        L[Listener: socket+bind+listen fd=3]
+        A[Acceptor: accept(fd=3) -> fd=4]
+        R[Reader/Writer: read/write fd=4]
         C[close(fd=4)]
     end
     L --> A --> R --> C
@@ -476,11 +476,11 @@ flowchart LR
 ```mermaid
 flowchart LR
     subgraph "One Process / Multiple Threads"
-        L[Thread 1: Listener<br>fd=3]
-        A[Thread 2: Acceptor<br>accept(fd=3)]
-        R1[Thread 3: Reader<br>read(fd=4)]
-        R2[Thread 4: Reader<br>read(fd=5)]
-        R3[Thread 5: Reader<br>read(fd=6)]
+        L[Thread 1: Listener fd=3]
+        A[Thread 2: Acceptor accept(fd=3)]
+        R1[Thread 3: Reader read(fd=4)]
+        R2[Thread 4: Reader read(fd=5)]
+        R3[Thread 5: Reader read(fd=6)]
     end
     L --> A
     A --> R1
@@ -493,7 +493,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     subgraph "One Process / Many Threads"
-        L[Thread 1: Listener<br>fd=3]
+        L[Thread 1: Listener fd=3]
         A1[Thread 2: Acceptor A1]
         A2[Thread 3: Acceptor A2]
         R1[Thread 4: Reader R1]
