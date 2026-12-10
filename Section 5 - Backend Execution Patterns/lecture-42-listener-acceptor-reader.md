@@ -10,7 +10,7 @@
 > |---|---|---|
 > | 1. What is a listener? (calls socket(), bind(), listen(); passively waits; does nothing else) | ✅ Documented | Unit 1 |
 > | 2. What is an acceptor? (has access to socket ID, calls accept() to get connection file descriptors) | ✅ Documented | Unit 2 |
-> | 3. What is a reader/writer? (reads/writes data on the connection; can be same or different from acceptor) | ⬜ Pending | Unit 3 |
+> | 3. What is a reader/writer? (reads/writes data on the connection; can be same or different from acceptor) | ✅ Documented | Unit 3 |
 > | 4. Can these roles be separated? (1 listener + N acceptors + M readers; enabled by threads/processes) | ⬜ Pending | Unit 4 |
 >
 > | Unit | Content |
@@ -198,5 +198,183 @@ ACCEPTOR                                      KERNEL
 1. **Chunk 1** — Acceptor calls `accept()` on the listening socket fd; kernel returns a new connected socket fd
 2. **Chunk 2** — Acceptor does not `read()` or `write()`; only takes connections from the queue
 3. **Chunk 3** — `accept()` blocks when accept queue is empty; each call returns one connected socket fd
+
+---
+
+## Unit 3 — What is a Reader/Writer?
+
+### Direct Answer
+
+A reader/writer is the thread or process that calls `read()`/`write()` on a **connected socket file descriptor** (e.g., fd=4 returned by `accept()`), NOT on the listening socket fd. It reads incoming request data from clients and writes response data back to them. The reader/writer can be the same thread/process as the acceptor, or a different one.
+
+---
+
+### Chunk 1 — Reader calls read() on connected socket fd
+
+**What the reader does:**
+
+```text
+ACCEPTOR                    READER/WRITER (thread/process)          KERNEL
+  |                                             |                                         |
+  |--- accept(fd=3) --------------------------> |                                         |
+  |                                             |                                         |  accept queue:
+  |                                             |                                         |  [Conn A][Conn B][Conn C]
+  |                                             |                                         |
+  |<--- connected socket (fd=4) --------------- |                                         |
+  |   (pass fd=4 to reader)                     |                                         |
+  |                                             |                                         |
+  |                                             |--- read(fd=4) ----------------------> |
+  |                                             |                                         |  receive buffer:
+  |                                             |                                         |  [raw bytes from client]
+  |                                             |                                         |
+  |                                             |<--- [raw request bytes] --------------- |
+  |                                             |                                         |
+```
+
+**Key points:**
+
+- The reader calls `read()` on the **connected socket fd** (fd=4), which was returned by `accept()`.
+- It never calls `read()` on the listening socket fd (fd=3).
+- It reads **raw TCP bytes** — not yet parsed HTTP/JSON/etc. (covered in Lecture 41).
+- `read()` can **block** if no data is available in the receive buffer.
+
+---
+
+### Chunk 2 — Writer calls write() on connected socket fd
+
+**What the writer does:**
+
+```text
+READER/WRITER (thread/process)          KERNEL                              CLIENT
+  |                                             |                                         |
+  |--- write(fd=4, "HTTP 200 OK...") ---------> |                                         |
+  |                                             |--- copy to send buffer                  |
+  |                                             |--- package into TCP segment ------------->|
+  |                                             |                                         |
+  |                                             |<--- ACK --------------------------------- |
+  |                                             |                                         |
+```
+
+**Key points:**
+
+- The writer calls `write()`/`send()` on the **connected socket fd** (fd=4).
+- It writes **raw bytes** — the HTTP/TLS library may encrypt/prepare them first (covered in Lecture 41).
+- The kernel copies data from process memory into the kernel send buffer, then dispatches TCP segments.
+- After `write()` returns, the data may still be buffered in the kernel — it's not guaranteed to be on the wire yet.
+
+---
+
+### Chunk 3 — Reader and writer can be the same or different
+
+**Same thread/process (single role):**
+
+```text
+ONE PROCESS (listener + acceptor + reader + writer)
+  |
+  |--- socket(), bind(), listen()          [listener role]
+  |--- accept(fd=3) → fd=4                  [acceptor role]
+  |--- read(fd=4)  → request bytes           [reader role]
+  |--- write(fd=4) → response bytes          [writer role]
+  |--- close(fd=4)                           [cleanup]
+```
+
+**Different threads/processes (split roles):**
+
+```text
+THREAD 1 (acceptor)                    THREAD 2 (reader/writer)
+  |                                       |
+  |--- accept(fd=3) → fd=4                |                                       |
+  |                                       |                                       |
+  |--- pass fd=4 to Thread 2 -----------> |--- read(fd=4) → request bytes          |
+  |                                       |--- write(fd=4) → response bytes        |
+  |                                       |
+  |--- accept(fd=3) → fd=5                |--- read(fd=5) → request bytes          |
+  |                                       |--- write(fd=5) → response bytes        |
+```
+
+**Why split?** Because accepting is cheap (queue management) while reading/writing is expensive (data processing, parsing, business logic). You can have fewer acceptors and more readers to match the workload.
+
+---
+
+### Assembly Order — Unit 3
+
+1. **Chunk 1** — Reader calls `read()` on connected socket fd; reads raw request bytes
+2. **Chunk 2** — Writer calls `write()` on connected socket fd; writes response bytes
+3. **Chunk 3** — Reader and writer can be same or different thread/process; split for scalability
+
+---
+
+---
+
+## Full Flow — Complete Sequence Diagram (Listener → Acceptor → Reader/Writer)
+
+### The Entire Relationship — All Three Roles
+
+```text
+CLIENT                                                  LISTENER              ACCEPTOR              READER/WRITER              KERNEL
+  |                                                     (fd=3)                (fd=4,5,6...)         (fd=4,5,6...)
+  |                                                                           |
+  |--- TCP handshake (SYN/SYN-ACK/ACK) ------------------------------>|                                                   |  SYN queue → accept queue
+  |                                                                   |                                                       |
+  |                                                                   |   [listening on fd=3]                                 |   accept queue: [Conn A]
+  |                                                                   |                                                       |
+  |                                                                   |                                                     |<--- accept(fd=3) ----
+  |                                                                   |--- accept(fd=3) ----------------------------------->|   remove Conn A from queue
+  |                                                                   |                                                     |
+  |                                                                   |<--- connected socket fd=4 -------------------------|   give fd=4 to acceptor
+  |                                                                   |                                                     |
+  |                                                                   |--- pass fd=4 to reader ---------------------------->|                                                     |
+  |                                                                   |                                                     |
+  |                                                                   |                                                     |--- read(fd=4) --->|
+  |                                                                   |                                                     |   receive buffer: [HTTP request]
+  |                                                                   |                                                     |
+  |<--- [response bytes] ---------------------------------------------|                                                     |<--- [raw request bytes]
+  |                                                                   |                                                     |
+  |                                                                   |                                                     |--- write(fd=4, "HTTP 200") --->|
+  |                                                                   |                                                     |   send buffer: [response bytes]
+  |                                                                   |                                                     |
+  |                                                                   |                                                     |   [kernel dispatches TCP segment to client]
+  |                                                                   |                                                     |
+  |                                                                   |                                                     |--- close(fd=4) ---->|
+  |                                                                   |                                                     |
+  |                                                                   |   [still listening on fd=3 for next client]         |                                                     |
+```
+
+### Step-by-step flow:
+
+| Step | Actor | Action | Socket fd |
+|------|-------|--------|-----------|
+| 1 | Listener | `socket()`, `bind(ip, port)`, `listen()` | fd=3 (listening) |
+| 2 | Client | TCP three-way handshake with server | — |
+| 3 | Kernel | Completes handshake, moves to accept queue | — |
+| 4 | Acceptor | `accept(fd=3)` | fd=3 → returns fd=4 |
+| 5 | Acceptor | Passes fd=4 to reader/writer | fd=4 |
+| 6 | Reader | `read(fd=4)` | reads request bytes |
+| 7 | Writer | `write(fd=4, response)` | writes response bytes |
+| 8 | Reader/Writer | `close(fd=4)` | closes connection |
+| 9 | Listener | Still on fd=3, ready for next client | fd=3 unchanged |
+
+---
+
+### Role separation matrix
+
+| Architecture | Listener | Acceptor | Reader/Writer | Use case |
+|--------------|----------|----------|---------------|----------|
+| Single process | Same thread | Same thread | Same thread | Simple backend, low concurrency |
+| Split acceptor/reader | Thread A | Thread B | Threads C,D,E | High connection rate, heavy processing |
+| 1 listener + N acceptors + M readers | 1 thread | N threads | M threads | Maximum throughput, multiprocessing |
+
+---
+
+### Assembly Order — Full Flow
+
+1. Listener creates socket, binds, listens (fd=3)
+2. Client performs TCP handshake; kernel queues completed connection
+3. Acceptor calls `accept(fd=3)`; kernel returns connected socket fd=4
+4. Acceptor passes fd=4 to Reader/Writer
+5. Reader calls `read(fd=4)` to get request bytes
+6. Writer calls `write(fd=4)` to send response bytes
+7. Reader/Writer calls `close(fd=4)`
+8. Listener continues on fd=3 for the next client
 
 ---
